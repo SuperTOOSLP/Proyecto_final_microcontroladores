@@ -1,170 +1,203 @@
-# Control PID de motores con Arduino Uno
+# ⚖️ Balancín Aerodinámico de Doble Rotor: Control PID Multitarea en FreeRTOS (ATmega328P)
 
-Firmware en C para un **Arduino Uno (ATmega328P)** que mide un sensor analogico, convierte la lectura en un angulo estimado y regula dos motores mediante un controlador PID. La comunicacion con el equipo de control se realiza por UART.
+[![Licencia: MIT](https://img.shields.io/badge/Licencia-MIT-blue.svg)](LICENSE)
+[![Plataforma: Atmel AVR](<https://img.shields.io/badge/Plataforma-ATmega328P%20%2F%20Arduino%20Uno-00979D.svg>)](https://www.microchip.com/)
+[![RTOS: FreeRTOS](https://img.shields.io/badge/RTOS-Arduino__FreeRTOS-red.svg)](https://www.freertos.org/)
+[![Toolchain: PlatformIO](https://img.shields.io/badge/Build-PlatformIO-orange.svg)](https://platformio.org/)
 
-## Funcionamiento
+Firmware en **C Puro con FreeRTOS** para el control en lazo cerrado de un balancín aerodinámico accionados por dos motores DC con hélices (*Twin-Rotor System*). Implementa arquitectura multitarea síncrona con protección por Mutex y comunicación entre tareas mediante Colas (Queues).
 
-Al iniciar, el firmware configura:
+---
 
-- **Timer 0** para mantener un contador de milisegundos aproximado.
-- **Timer 1** en Fast PWM de 8 bits para los dos motores.
-- **UART0** a 9600 baudios, formato 8N1.
-- **ADC** con referencia AVCC y prescaler 128.
+## 📄 Informe Técnico y Modelo Matemático Completo
 
-El sistema comienza apagado. En el bucle principal:
+El informe experimental y la deducción matemática detallada del sistema se encuentran disponibles en la carpeta `docs/`:
 
-1. Recibe comandos por UART.
-2. Cada aproximadamente 50 ms, si el sistema esta activo, lee el ADC.
-3. Convierte la lectura en un angulo estimado.
-4. Calcula la salida PID.
-5. Aplica una correccion diferencial a los dos motores.
-6. Transmite el angulo calculado por UART.
+👉 **[PDF: Informe Modelo Matemático Balancín](docs/Informe_Modelo_Matematico_Balancin.pdf)**
 
-La salida PID se aplica de esta forma:
+---
 
-```text
-PWM_izquier = limitar(PWM_base + salida_PID, 0, 255)
-PWM_derecho = limitar(PWM_base - salida_PID, 0, 255)
+## 📌 Resumen del Sistema
+
+El sistema consta de una estructura rígida en pivote central con 1 Grado de Libertad (1-DOF) en su ángulo de inclinación $\beta(t)$. La estabilización se logra mediante la aceleración diferencial de dos motores de corriente continua. El microcontrolador ejecuta tres tareas concurrentes gestionadas por el planificador de **FreeRTOS**:
+
+1. **`task_adc_reader` (Prioridad 2):** Muestrea periódicamente el sensor analógico del pivote (ADC0) cada $10\,\text{ms}$ y envía las lecturas a una cola segura (`cola_adc`).
+2. **`task_control_pid` (Prioridad 3):** Desencadena la ley de control PID discreto cada $25-50\,\text{ms}$, calcula la acción integral trapezoidal acotada y genera las señales PWM mediante el Timer 1.
+3. **`task_uart_command` (Prioridad 1):** Procesa comandos de habilitación y apagado recibidos por la interfaz UART a $9600\,\text{baudios}$ con protección mediante Mutex (`uart_mutex`).
+
+---
+
+## 📐 Modelado Dinámico (Euler-Lagrange)
+
+La dinámica no lineal del balanceo derivada del Lagrangiano $L = T - U$ es:
+
+$$
+J_{\text{total}}\ddot{\beta}(t) + b_{\text{total}}\dot{\beta}(t) + M_b gl\sin\beta(t) = T_{\text{in}}(t)
+$$
+
+### Parámetros Físicos del Prototipo
+
+|       Símbolo       | Descripción                               | Valor Medido |                   Unidad                   |
+| :------------------: | :----------------------------------------- | :----------: | :----------------------------------------: |
+| $J_{\text{total}}$ | Inercia equivalente total del sistema      | $0.003101$ |        $\text{kg}\cdot\text{m}^2$        |
+| $b_{\text{total}}$ | Coeficiente de fricción viscosa en pivote |  $0.1734$  | $\text{N}\cdot\text{m}\cdot\text{s/rad}$ |
+|       $M_b$       | Masa de la barra estructural               |  $0.020$  |               $\text{kg}$               |
+|        $l$        | Distancia radial del pivote al motor       |  $0.2188$  |                $\text{m}$                |
+
+### Función de Transferencia de la Planta
+
+Linealizando alrededor de $\beta \approx 0 \implies \sin\beta \approx \beta$:
+
+$$
+G(s) = \frac{\beta(s)}{T_{\text{in}}(s)} = \frac{1}{J_{\text{total}}s^2 + b_{\text{total}}s + M_b gl} = \frac{1}{0.003101 s^2 + 0.1734 s + 0.0429}
+$$
+
+---
+
+## 🏗️ Arquitectura Multitarea (FreeRTOS Kernel)
+
+```mermaid
+graph TB
+    subgraph HARDWARE ["🔌 HARDWARE Y PERIFÉRICOS DE ENTRADA / SALIDA"]
+        direction LR
+        ADC["📡 Sensor Inclinación (ADC0 / Pin A0)"]
+        MOT_L["🚁 Motor Izquierdo (PWM D9 / OC1A)"]
+        MOT_R["🚁 Motor Derecho (PWM D10 / OC1B)"]
+        UART["💻 Telemetría Serie UART (D0 RX / D1 TX @ 9600 bps)"]
+    end
+
+    subgraph KERNEL ["⚡ KERNEL FREERTOS (ATmega328P - 16 MHz)"]
+        direction TB
+
+        subgraph TAREAS ["📌 Tareas Concurrentes (FreeRTOS Tasks)"]
+            direction LR
+            T_ADC["📡 task_adc_reader<br/>(Prioridad 2 - 10ms)"]
+            T_PID["🎛️ task_control_pid<br/>(Prioridad 3 - 25ms)"]
+            T_UART["🎮 task_uart_command<br/>(Prioridad 1 - 50ms)"]
+        end
+
+        subgraph RECURSOS ["🔄 Comunicación Síncrona Inter-Tareas (IPC)"]
+            direction LR
+            QUEUE["📦 Cola: cola_adc<br/>(Buffer 1 muestra)"]
+            MUTEX["🔒 Semáforo: uart_mutex<br/>(Exclusión mutua TX)"]
+            FLAG["🚩 Bandera: system_active<br/>(1: ON / 0: OFF)"]
+        end
+    end
+
+    ADC -->|"Lectura Tasa 10ms"| T_ADC
+    T_ADC -->|"xQueueSend()"| QUEUE
+    QUEUE -->|"xQueueReceive()"| T_PID
+
+    UART -->|"Comandos '1' / '0'"| T_UART
+    T_UART -->|"Conmutación Estado"| FLAG
+    FLAG -.->|"Habilita / Desactiva PWM"| T_PID
+
+    T_PID -->|"Escritura Duty Cycle OC1A"| MOT_L
+    T_PID -->|"Escritura Duty Cycle OC1B"| MOT_R
+
+    T_PID -->|"xSemaphoreTake()"| MUTEX
+    MUTEX -->|"Envío Trama 'Ang:X'"| UART
 ```
 
-## Conexion de pines
+---
 
-| Funcion | Pin del ATmega328P | Pin Arduino Uno | Configuracion |
-| --- | --- | --- | --- |
-| Sensor analogico | PC0 / ADC0 | A0 | Entrada ADC |
-| Motor izquierdo | PB1 / OC1A | D9 | Salida PWM |
-| Motor derecho | PB2 / OC1B | D10 | Salida PWM |
-| LED auxiliar | PB5 | D13 | Salida digital, actualmente sin uso |
-| UART RX | PD0 / RXD | D0 | Recepcion serie |
-| UART TX | PD1 / TXD | D1 | Transmision serie |
+## 🔌 Conexión de Pines (ATmega328P / Arduino Uno)
 
-> El codigo selecciona `ADC0` mediante `ADMUX`. El comentario existente en `adc.c` menciona ADC1, pero no coincide con el registro configurado.
+| Función                         | Pin ATmega328P | Pin Arduino Uno | Configuración Periférico                |
+| :------------------------------- | :------------: | :-------------: | :---------------------------------------- |
+| **Sensor de Inclinación** |    `PC0`    |     `A0`     | Entrada ADC (Prescaler 128, AVCC)         |
+| **Motor Izquierdo**        |    `PB1`    |     `D9`     | Salida PWM (`OC1A` - Timer 1 Fast PWM)  |
+| **Motor Derecho**          |    `PB2`    |     `D10`     | Salida PWM (`OC1B` - Timer 1 Fast PWM)  |
+| **UART RX**                |    `PD0`    |     `D0`     | Recepción Serie ($9600\,\text{bps}$)   |
+| **UART TX**                |    `PD1`    |     `D1`     | Transmisión Serie ($9600\,\text{bps}$) |
 
-Los pines D9 y D10 entregan PWM, pero el firmware no controla el sentido de giro. Para usar motores reales se necesita una etapa de potencia o un driver adecuado entre el Arduino y los motores.
+---
 
-## Comunicacion serie
+## 🎛️ Algoritmo de Control PID y Distribución
 
-Configuracion:
+La salida PID se calcula en tiempo discreto ($dt = 50\,\text{ms}$) dentro de `task_control_pid`:
 
-- Velocidad: **9600 baudios**
-- Datos: **8 bits**
-- Parada: **1 bit**
-- Paridad: **ninguna**
+$$
+u(t) = K_p e(t) + K_i \int_0^t e(\tau)d\tau + K_d \frac{de(t)}{dt}
+$$
 
-Comandos aceptados:
+Las señales de control aplicadas a los motores mediante el **Allocation Control** son:
 
-| Caracter | Accion |
-| --- | --- |
-| `1` | Activa el control PID |
-| `0` | Desactiva el sistema y fija ambos PWM a cero |
+$$
+\text{PWM}_{\text{izquierdo}} = \text{acotar}(\text{PWM}_{\text{base}} + u(t), 0, 255)
+$$
 
-Mientras el sistema esta activo, se envia una linea con el angulo estimado aproximadamente cada 50 ms. Al arrancar tambien se envia:
+$$
+\text{PWM}_{\text{derecho}} = \text{acotar}(\text{PWM}_{\text{base}} - u(t), 0, 255)
+$$
 
-```text
-Iniciar
+### Parámetros PID Configurables (`src/main.c`)
+
+* $K_p = 0.4$, $K_i = 0.2$, $K_d = 0.1$
+* $\text{PWM}_{\text{base}} = 80$
+* Límite de Integrador: $[-120, 120]$
+
+---
+
+## 💻 Estructura del Repositorio
+
+```
+Proyecto_final_microcontroladores/
+├── README.md                           # Documentación principal del proyecto
+├── platformio.ini                      # Configuración de compilación para Atmel AVR y FreeRTOS
+├── Wokwi.toml                          # Configuración de simulación en Wokwi
+├── diagram.json                        # Esquemático de simulación interactiva
+├── docs/
+│   └── Informe_Modelo_Matematico_Balancin.pdf # Documento PDF del modelo matemático y pruebas
+├── include/
+│   ├── FreeRTOSConfig.h                # Configuración de ticks y heaps del Kernel FreeRTOS
+│   ├── acotar.h                        # Funciones de saturación y anti-windup
+│   ├── adc.h                           # Controlador del convertidor analógico-digital
+│   ├── angulo.h                        # Calibración lineal de lectura ADC a grados
+│   ├── pwm.h                           # Controlador Timer 1 para salidas PWM
+│   └── uart.h                          # Controlador de comunicación serie UART
+└── src/
+    ├── main.c                          # Declaración de tareas FreeRTOS, colas y PID principal
+    ├── acotar.c                        # Implementación de saturación
+    ├── adc.c                           # Driver analógico
+    ├── angulo.c                        # Conversión lineal
+    ├── pwm.c                           # Driver de Timer 1
+    └── uart.c                          # Driver UART con semáforo Mutex
 ```
 
-## Control PID
+---
 
-Los valores iniciales definidos en `src/main.c` son:
+## 🛰️ Comandos de Comunicación Serie (UART 9600 bps)
 
-| Parametro | Valor |
-| --- | ---: |
-| `kp` | 1.0 |
-| `ki` | 0.8 |
-| `kd` | 0.3 |
-| Setpoint | 0 |
-| PWM base | 80 |
-| Limite integral | -120 a 120 |
-| Limite de salida PWM | 0 a 255 |
+|     Comando     | Acción del Firmware                                                 |
+| :-------------: | :------------------------------------------------------------------- |
+| **`1`** | Activa el sistema multitarea de control PID (`system_active = 1`). |
+| **`0`** | Desactiva el sistema y fuerza la salida PWM de ambos motores a`0`. |
 
-La conversion actual del ADC a angulo es:
+---
 
-```text
-angulo = 0.225 * lectura_ADC + 119.25
-```
+## 🛠️ Compilación y Carga (PlatformIO)
 
-La lectura ADC utilizada es de 10 bits. La funcion de limitacion de la integral evita que esta crezca indefinidamente y la limitacion de salida mantiene los valores dentro del rango valido del PWM.
-
-## Estructura del proyecto
-
-```text
-include/
-  acotar.h   Limites de integral y salida
-  adc.h      Configuracion y lectura del ADC
-  angulo.h   Conversion ADC a angulo
-  millis.h   Temporizacion basada en Timer 0
-  pwm.h      Control PWM de los motores
-  uart.h     Comunicacion serie
-src/
-  acotar.c
-  adc.c
-  angulo.c
-  main.c     Inicializacion y bucle principal
-  millis.c
-  pwm.c
-  uart.c
-test/
-  README     Carpeta preparada para pruebas de PlatformIO
-platformio.ini
-```
-
-## Requisitos
-
-- Visual Studio Code
-- Extension PlatformIO IDE
-- Arduino Uno conectado por USB
-- Driver USB del adaptador o placa, si el sistema operativo lo necesita
-
-La plataforma configurada es `atmelavr`, la placa es `uno` y el proyecto no utiliza el framework Arduino. PlatformIO declara FreeRTOS como dependencia, aunque actualmente no hay tareas ni APIs de FreeRTOS utilizadas por el firmware.
-
-## Compilar y cargar
-
-Desde la raiz del proyecto:
+### 1. Compilar el Proyecto
 
 ```bash
 pio run
+```
+
+### 2. Cargar al Arduino Uno
+
+```bash
 pio run --target upload
 ```
 
-Para abrir un monitor serie:
+### 3. Monitor Serial
 
 ```bash
 pio device monitor --baud 9600
 ```
 
-El puerto de carga puede especificarse cuando sea necesario:
+---
 
-```bash
-pio run --target upload --upload-port COM3
-pio device monitor --port COM3 --baud 9600
-```
+## 📄 Licencia
 
-Sustituye `COM3` por el puerto asignado a la placa.
-
-## Prueba rapida
-
-1. Conecta el Arduino Uno y el driver de motores.
-2. Abre el monitor serie a 9600 baudios.
-3. Envia `1` para activar el control.
-4. Comprueba que aparecen valores de angulo en lineas separadas.
-5. Envia `0` para detener inmediatamente ambos motores.
-
-La carpeta `test/` esta preparada para las pruebas unitarias de PlatformIO, pero actualmente solo contiene la documentacion generada por la plantilla y no incluye casos de prueba ejecutables.
-
-## Modulos principales
-
-- `main.c`: coordina el sistema, procesa comandos y ejecuta el PID.
-- `adc.c`: configura ADC0 y relanza conversiones mediante la ISR del ADC.
-- `angulo.c`: aplica la calibracion lineal del sensor.
-- `pwm.c`: configura Timer 1 y escribe los registros `OCR1A` y `OCR1B`.
-- `millis.c`: mantiene el contador temporal usando el desbordamiento de Timer 0.
-- `uart.c`: implementa la UART y la impresion de cadenas.
-- `acotar.c`: limita la integral y las salidas a rangos validos.
-
-## Consideraciones actuales
-
-- No hay reinicio del estado integral ni de `error_anterior` al cambiar entre apagado y activo.
-- La lectura ADC se comparte entre el bucle principal y la ISR; cualquier ampliacion deberia revisar la sincronizacion.
-- El valor de `set_point` esta fijado en cero y los parametros PID estan definidos directamente en `main.c`.
-- No hay deteccion de desconexion del sensor, fallo del driver ni parada por sobrecorriente.
+Este proyecto se distribuye bajo la Licencia MIT.
