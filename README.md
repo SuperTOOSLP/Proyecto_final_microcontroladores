@@ -9,6 +9,15 @@ Firmware en **C Puro con FreeRTOS** para el control en lazo cerrado de un balanc
 
 ---
 
+## 👥 Autores / Integrantes
+
+* **Juan Manuel Gonzalez Banguero**
+* **Luis José Pinto Gonzalez**
+* **Andres David Nazarith Gomez**
+* **Johan Alexander Cuellar**
+
+---
+
 ## 📄 Informe Técnico y Modelo Matemático Completo
 
 El informe experimental y la deducción matemática detallada del sistema se encuentran disponibles en la carpeta `docs/`:
